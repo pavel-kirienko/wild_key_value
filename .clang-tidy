@@ -30,6 +30,7 @@ Checks: >-
   -readability-function-cognitive-complexity,
   -llvm-header-guard,
   -llvm-include-order,
+  -llvm-prefer-static-over-anonymous-namespace,
   -misc-non-private-member-variables-in-classes,
   -cppcoreguidelines-non-private-member-variables-in-classes,
   -cppcoreguidelines-pro-bounds-pointer-arithmetic,
@@ -51,6 +52,8 @@ Checks: >-
   -*named-parameter,
   -*-avoid-const-or-ref-data-members,
   -*-unchecked-optional-access,
+CheckOptions:
+  misc-const-correctness.WarnPointersAsPointers: false
 WarningsAsErrors: '*'
 HeaderFilterRegex: '.*\.hpp'
 FormatStyle: file

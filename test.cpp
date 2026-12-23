@@ -1439,6 +1439,58 @@ void test_route_key_with_tokens() // Substitution tokens have no special meaning
     kv.purge();
 }
 
+void test_null_key() // Same as an empty key.
+{
+    Memory mem(50);
+    WildKV kv(mem);
+    kv[""]  = "01";
+    kv["*"] = "02";
+    kv["a"] = "03";
+    TEST_ASSERT_NOT_NULL(::wkv_get(&kv, ::wkv_key(nullptr)));
+    TEST_ASSERT_EQUAL_PTR(::wkv_get(&kv, ""_wkv), ::wkv_get(&kv, ::wkv_key(nullptr)));
+    TEST_ASSERT_EQUAL_PTR(::wkv_get(&kv, ""_wkv), ::wkv_set(&kv, ::wkv_key(nullptr)));
+    {
+        Collector col;
+        TEST_ASSERT_NULL(wkv_match(&kv, ::wkv_key(nullptr), &col, Collector::trampoline));
+        TEST_ASSERT(col.get_only().check("", {}, "01"));
+    }
+    {
+        Collector col;
+        TEST_ASSERT_NULL(wkv_route(&kv, ::wkv_key(nullptr), &col, Collector::trampoline));
+        TEST_ASSERT_EQUAL_size_t(2, col.get_matches().size());
+        TEST_ASSERT(col.get_matches()[0].check("*", {{0, ""}}, "02"));
+        TEST_ASSERT(col.get_matches()[1].check("", {}, "01"));
+    }
+    kv.purge();
+}
+
+void test_match_route_equal_tokens() // The one-segment substitution takes precedence.
+{
+    Memory mem(50);
+    WildKV kv(mem);
+    kv.sub_any = kv.sub_one;
+    kv["a/?"]  = "01";
+    {
+        Collector col;
+        TEST_ASSERT_NULL(wkv_route(&kv, "a"_wkv, &col, Collector::trampoline));
+        TEST_ASSERT_NULL(wkv_route(&kv, "a/b/c"_wkv, &col, Collector::trampoline));
+        TEST_ASSERT(col.get_matches().empty());
+        TEST_ASSERT_NULL(wkv_route(&kv, "a/b"_wkv, &col, Collector::trampoline));
+        TEST_ASSERT(col.get_only().check("a/?", {{0, "b"}}, "01"));
+    }
+    kv["a"]     = "02";
+    kv["a/b"]   = "03";
+    kv["a/b/c"] = "04";
+    {
+        Collector col;
+        TEST_ASSERT_NULL(wkv_match(&kv, "a/?"_wkv, &col, Collector::trampoline));
+        TEST_ASSERT_EQUAL_size_t(2, col.get_matches().size());
+        TEST_ASSERT(col.get_matches()[0].check("a/?", {{0, "?"}}, "01"));
+        TEST_ASSERT(col.get_matches()[1].check("a/b", {{0, "b"}}, "03"));
+    }
+    kv.purge();
+}
+
 void test_route_early_stop()
 {
     Memory mem(50);
@@ -1553,7 +1605,7 @@ void test_match_route_exhaustive()
         }
     }
 
-    for (const std::size_t stride : {1U, 3U}) { // Skip some entries to obtain intermediate nodes without a value.
+    for (const std::size_t stride : {1U, 5U}) { // Skip some entries to obtain intermediate nodes without a value.
         Memory mem(10000);
         WildKV kv(mem);
         Table  match_ref;
@@ -1670,6 +1722,8 @@ int main(const int argc, const char* const argv[])
     RUN_TEST(test_route_key_with_tokens);
     RUN_TEST(test_route_early_stop);
 
+    RUN_TEST(test_null_key);
+    RUN_TEST(test_match_route_equal_tokens);
     RUN_TEST(test_match_route_exhaustive);
 
     RUN_TEST(test_has_substitution_tokens);

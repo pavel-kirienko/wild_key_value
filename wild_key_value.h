@@ -154,6 +154,7 @@ struct wkv_t
     char sep;
 
     /// The substitution characters can be changed at runtime to any non-zero character.
+    /// If they are equal, the one-segment substitution takes precedence.
     /// Currently, we require each substitution token to be just a single character long.
     /// We could trivially allow multi-character substitution tokens by replacing these chars with wkv_str_t,
     /// but there doesn't appear to be a need for that at the moment, and this feature comes with a performance penalty.
@@ -287,7 +288,7 @@ static inline wkv_node_t* wkv_at(wkv_t* const self, size_t index);
 /// It is difficult to avoid these issues without a significant performance and memory penalty,
 /// hence the limitation is imposed.
 ///
-/// Hint: a sequence of "*/>" is similar to the glob recursive wildcard "**". It matches one or more segments;
+/// Hint: ">" is similar to the glob recursive wildcard "**". Use a sequence of "*/>" to match one or more segments;
 /// e.g. "abc/*/>" matches "abc/def" but not "abc".
 ///
 /// When a pattern match occurs, WKV provides a list of substitutions that had to be made to match the key against
@@ -332,6 +333,7 @@ struct wkv_event_t
 
 /// Invoked on every positive result while searching.
 /// Searching stops when this function returns a non-NULL value, which is then propagated back to the caller.
+/// The callback must not modify the container except for the node values.
 typedef void* (*wkv_callback_t)(wkv_event_t);
 
 /// Searches for keys in the container that match the specified pattern.
@@ -390,10 +392,11 @@ typedef struct
 
 static inline _wkv_split_t _wkv_split(const wkv_str_t key, const char sep)
 {
-    WKV_ASSERT(key.str != NULL);
-    const char* const slash   = (const char*)memchr(key.str, sep, key.len);
-    const size_t      seg_len = (slash != NULL) ? (size_t)(slash - key.str) : key.len;
-    _wkv_split_t      out     = {{seg_len, key.str}, {0, ""}, slash == NULL};
+    WKV_ASSERT((key.str != NULL) || (key.len == 0));
+    const char* const str     = (key.str != NULL) ? key.str : ""; // The head is never NULL, see _wkv_next().
+    const char* const slash   = (const char*)memchr(str, sep, key.len);
+    const size_t      seg_len = (slash != NULL) ? (size_t)(slash - str) : key.len;
+    _wkv_split_t      out     = {{seg_len, str}, {0, ""}, slash == NULL};
     if (slash != NULL) {
         out.tail.str = slash + 1;
         out.tail.len = key.len - seg_len - 1U;
@@ -656,7 +659,7 @@ static inline void* _wkv_hit_node(const _wkv_hit_ctx_t* const           ctx,
     }                               \
     (void)0
 
-/// Drops the first segment. The head of an exhausted query is NULL; otherwise it is never NULL, even if empty.
+/// Drops the first segment. The head of an exhausted query is NULL.
 static inline _wkv_split_t _wkv_next(const _wkv_hit_ctx_t* const ctx, const _wkv_split_t qs)
 {
     static const _wkv_split_t end = {{0, NULL}, {0, NULL}, true};
@@ -681,7 +684,7 @@ static inline wkv_edge_t* _wkv_child(const wkv_node_t* const node, const wkv_str
 // We do not allow more than one per path to manage the search complexity and avoid double-matching the key.
 // The initial substitution ordinal shall be -1.
 //
-// Currently, we DO NOT support removal of nodes from the callback, for the sole reason that removal
+// Currently, we DO NOT support addition or removal of nodes from the callback, for the sole reason that it
 // would invalidate our edges traversal state. This can be doctored, if necessary.
 
 // MATCH
@@ -702,11 +705,12 @@ static inline void* _wkv_match_sub_one(const _wkv_hit_ctx_t* const    ctx,
                                        const bool                     any_seen)
 {
     WKV_ASSERT((subs.tail == NULL) || (subs.tail->next == NULL));
-    void* result = NULL;
-    for (size_t i = 0; (i < node->n_edges) && (result == NULL); ++i) {
+    const _wkv_split_t qs_next = _wkv_next(ctx, qs);
+    void*              result  = NULL;
+    for (size_t i = 0; (result == NULL) && (i < node->n_edges); ++i) {
         wkv_edge_t* const edge = node->edges[i];
         _wkv_SUBSTITUTION_PUSH(subs, subs_new, _wkv_edge_seg(edge), sub_ord);
-        result = _wkv_match(ctx, &edge->node, _wkv_next(ctx, qs), sub_ord, subs_new, any_seen);
+        result = _wkv_match(ctx, &edge->node, qs_next, sub_ord, subs_new, any_seen);
         _wkv_SUBSTITUTION_POP(subs);
     }
     return result;
@@ -721,7 +725,7 @@ static inline void* _wkv_match_sub_any(const _wkv_hit_ctx_t* const    ctx,
 {
     WKV_ASSERT((subs.tail == NULL) || (subs.tail->next == NULL));
     void* result = _wkv_match(ctx, node, _wkv_next(ctx, qs), sub_ord, subs, true);
-    for (size_t i = 0; (i < node->n_edges) && (result == NULL); ++i) {
+    for (size_t i = 0; (result == NULL) && (i < node->n_edges); ++i) {
         wkv_edge_t* const edge = node->edges[i];
         _wkv_SUBSTITUTION_PUSH(subs, subs_new, _wkv_edge_seg(edge), sub_ord);
         result = _wkv_match_sub_any(ctx, &edge->node, qs, sub_ord, subs_new);
@@ -807,7 +811,7 @@ static inline void* _wkv_route(const _wkv_hit_ctx_t* const    ctx,
     if ((result == NULL) && (!end) && (one != NULL)) {
         result = _wkv_route_sub_one(ctx, one, qs, sub_ord + 1, subs, any_seen);
     }
-    if ((result == NULL) && (any != NULL)) {
+    if ((result == NULL) && (any != NULL) && (any != one)) { // If the tokens are equal, sub_one takes precedence.
         result = _wkv_route_sub_any(ctx, any, qs, sub_ord + 1, subs);
     }
     if ((result == NULL) && (!end)) {

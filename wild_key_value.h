@@ -287,7 +287,8 @@ static inline wkv_node_t* wkv_at(wkv_t* const self, size_t index);
 /// It is difficult to avoid these issues without a significant performance and memory penalty,
 /// hence the limitation is imposed.
 ///
-/// Hint: a sequence of "*/>" is similar to the glob recursive wildcard "**".
+/// Hint: a sequence of "*/>" is similar to the glob recursive wildcard "**". It matches one or more segments;
+/// e.g. "abc/*/>" matches "abc/def" but not "abc".
 ///
 /// When a pattern match occurs, WKV provides a list of substitutions that had to be made to match the key against
 /// the pattern; this is conceptually similar to capture groups in regular expressions.
@@ -301,7 +302,8 @@ static inline wkv_node_t* wkv_at(wkv_t* const self, size_t index);
 /// 3. #1 "456"
 /// 4. #1 "xyz"
 ///
-/// Another example: pattern "abc/>/def" matching "abc/def" produces no substitutions.
+/// Another example: pattern "abc/>/def" matching "abc/def" produces no substitutions;
+/// likewise for pattern "abc/>" matching "abc".
 struct wkv_substitution_t
 {
     wkv_str_t           str;     ///< The string that matched the substitution token in the pattern.
@@ -347,6 +349,7 @@ static inline void* wkv_match(wkv_t* const         self,
                               const wkv_callback_t callback);
 
 /// Searches for patterns in the container that match the specified key.
+/// Substitution tokens have no special meaning in the key.
 /// Matching elements are reported in an unspecified order.
 ///
 /// Searching stops when callback returns a non-NULL value, which is then propagated back to the caller.
@@ -659,7 +662,7 @@ static inline void* _wkv_hit_node(const _wkv_hit_ctx_t* const           ctx,
 /// would invalidate our edges traversal state. This can be doctored, if necessary.
 /// The initial substitution ordinal shall be -1.
 static inline void* _wkv_match(const _wkv_hit_ctx_t* const    ctx,
-                               const wkv_node_t* const        node,
+                               wkv_node_t* const              node,
                                const _wkv_split_t             qs,
                                const ptrdiff_t                sub_ord,
                                const _wkv_substitution_list_t subs,
@@ -712,13 +715,14 @@ static inline void* _wkv_match_sub_many(const _wkv_hit_ctx_t* const    ctx,
 
 /// Matches any-segment substitution (zero or more): a/>/b ==> a/b, a/*/b, a/*/*/b, ...
 static inline void* _wkv_match_sub_any(const _wkv_hit_ctx_t* const    ctx,
-                                       const wkv_node_t* const        node,
+                                       wkv_node_t* const              node,
                                        const _wkv_split_t             qs,
                                        const ptrdiff_t                sub_ord,
                                        const _wkv_substitution_list_t subs)
 {
     WKV_ASSERT((subs.tail == NULL) || (subs.tail->next == NULL));
-    void* result = qs.last ? NULL : _wkv_match(ctx, node, _wkv_split(qs.tail, ctx->self->sep), sub_ord, subs, true);
+    void* result = qs.last ? _wkv_hit_node(ctx, node, &subs)
+                           : _wkv_match(ctx, node, _wkv_split(qs.tail, ctx->self->sep), sub_ord, subs, true);
     if (result == NULL) {
         result = _wkv_match_sub_many(ctx, node, qs, sub_ord, subs);
     }
@@ -726,7 +730,7 @@ static inline void* _wkv_match_sub_any(const _wkv_hit_ctx_t* const    ctx,
 }
 
 static inline void* _wkv_match(const _wkv_hit_ctx_t* const    ctx,
-                               const wkv_node_t* const        node,
+                               wkv_node_t* const              node,
                                const _wkv_split_t             qs,
                                const ptrdiff_t                sub_ord,
                                const _wkv_substitution_list_t subs,
@@ -762,6 +766,19 @@ static inline void* _wkv_route(const _wkv_hit_ctx_t* const    ctx,
                                const _wkv_substitution_list_t subs,
                                const bool                     any_seen);
 
+/// The key ends at this node, so its any-segment child also matches with zero segments.
+static inline void* _wkv_route_end(const _wkv_hit_ctx_t* const    ctx,
+                                   wkv_node_t* const              node,
+                                   const _wkv_substitution_list_t subs,
+                                   const bool                     any_seen)
+{
+    const wkv_str_t   sub_any = {1, &ctx->self->sub_any};
+    const ptrdiff_t   k       = any_seen ? -1 : _wkv_bisect(node, sub_any);
+    wkv_edge_t* const any     = (k >= 0) ? node->edges[k] : NULL; // Do not access the node after the callback.
+    void* const       result  = _wkv_hit_node(ctx, node, &subs);
+    return ((result == NULL) && (any != NULL)) ? _wkv_hit_node(ctx, &any->node, &subs) : result;
+}
+
 static inline void* _wkv_route_sub_one(const _wkv_hit_ctx_t* const    ctx,
                                        wkv_edge_t* const              edge,
                                        const _wkv_split_t             qs,
@@ -772,7 +789,7 @@ static inline void* _wkv_route_sub_one(const _wkv_hit_ctx_t* const    ctx,
     WKV_ASSERT((subs.tail == NULL) || (subs.tail->next == NULL));
     _wkv_SUBSTITUTION_PUSH(subs, subs_new, qs.head, sub_ord);
     void* const result =
-      qs.last ? _wkv_hit_node(ctx, &edge->node, &subs_new)
+      qs.last ? _wkv_route_end(ctx, &edge->node, subs_new, any_seen)
               : _wkv_route(ctx, &edge->node, _wkv_split(qs.tail, ctx->self->sep), sub_ord, subs_new, any_seen);
     _wkv_SUBSTITUTION_POP(subs);
     return result;
@@ -818,13 +835,16 @@ static inline void* _wkv_route(const _wkv_hit_ctx_t* const    ctx,
             result = _wkv_route_sub_any(ctx, node->edges[k], qs, sub_ord + 1, subs);
         }
     }
-    if (result == NULL) {
+    // An active substitution edge is never followed verbatim, even if the key itself contains the token.
+    const bool x_any = (qs.head.len == 1) && (qs.head.str[0] == ctx->self->sub_any) && (!any_seen);
+    const bool x_one = (qs.head.len == 1) && (qs.head.str[0] == ctx->self->sub_one);
+    if ((result == NULL) && (!x_any) && (!x_one)) {
         const ptrdiff_t k = _wkv_bisect(node, qs.head);
         if (k >= 0) {
             wkv_edge_t* const edge = node->edges[k];
             // _wkv_route() is a tail call
             result = qs.last
-                       ? _wkv_hit_node(ctx, &edge->node, &subs)
+                       ? _wkv_route_end(ctx, &edge->node, subs, any_seen)
                        : _wkv_route(ctx, &edge->node, _wkv_split(qs.tail, ctx->self->sep), sub_ord, subs, any_seen);
         }
     }

@@ -12,6 +12,7 @@
 #include <string_view>
 #include <string>
 #include <vector>
+#include <map>
 #include <unordered_set>
 #include <unordered_map>
 #include <utility>
@@ -800,20 +801,22 @@ void test_match()
         Collector collector;
         TEST_ASSERT_NULL(wkv_match(&kv, "a/b/*"_wkv, &collector, Collector::trampoline));
         const auto& matches = collector.get_matches();
-        TEST_ASSERT_EQUAL_size_t(2, matches.size());
-        TEST_ASSERT(matches[0].check("a/b/1", {{0, "1"}}, "1"));
-        TEST_ASSERT(matches[1].check("a/b/2", {{0, "2"}}, "2"));
+        TEST_ASSERT_EQUAL_size_t(3, matches.size());
+        TEST_ASSERT(matches[0].check("a/b", {}, "B"));
+        TEST_ASSERT(matches[1].check("a/b/1", {{0, "1"}}, "1"));
+        TEST_ASSERT(matches[2].check("a/b/2", {{0, "2"}}, "2"));
     }
     {
         Collector collector;
         TEST_ASSERT_NULL(wkv_match(&kv, "a/d/*"_wkv, &collector, Collector::trampoline));
         const auto& matches = collector.get_matches();
-        TEST_ASSERT_EQUAL_size_t(5, matches.size());
-        TEST_ASSERT(matches[0].check("a/d/5", {{0, "5"}}, "5"));
-        TEST_ASSERT(matches[1].check("a/d/6/1", {{0, "6"}, {0, "1"}}, "101"));
-        TEST_ASSERT(matches[2].check("a/d/6/2", {{0, "6"}, {0, "2"}}, "102"));
-        TEST_ASSERT(matches[3].check("a/d/6/e", {{0, "6"}, {0, "e"}}, "E"));
-        TEST_ASSERT(matches[4].check("a/d/6/f", {{0, "6"}, {0, "f"}}, "F"));
+        TEST_ASSERT_EQUAL_size_t(6, matches.size());
+        TEST_ASSERT(matches[0].check("a/d", {}, "D"));
+        TEST_ASSERT(matches[1].check("a/d/5", {{0, "5"}}, "5"));
+        TEST_ASSERT(matches[2].check("a/d/6/1", {{0, "6"}, {0, "1"}}, "101"));
+        TEST_ASSERT(matches[3].check("a/d/6/2", {{0, "6"}, {0, "2"}}, "102"));
+        TEST_ASSERT(matches[4].check("a/d/6/e", {{0, "6"}, {0, "e"}}, "E"));
+        TEST_ASSERT(matches[5].check("a/d/6/f", {{0, "6"}, {0, "f"}}, "F"));
     }
     {
         Collector collector;
@@ -1030,8 +1033,9 @@ void test_match_3()
     {
         Collector col;
         TEST_ASSERT_NULL(wkv_match(&kv, "/*"_wkv, &col, Collector::trampoline));
-        TEST_ASSERT_EQUAL_size_t(1, col.get_matches().size());
-        TEST_ASSERT(col.get_matches()[0].check("/", {{0, ""}}, "02"));
+        TEST_ASSERT_EQUAL_size_t(2, col.get_matches().size());
+        TEST_ASSERT(col.get_matches()[0].check("", {}, "01"));
+        TEST_ASSERT(col.get_matches()[1].check("/", {{0, ""}}, "02"));
     }
     {
         Collector col;
@@ -1081,6 +1085,54 @@ void test_match_4()
     kv["a/b/z"].erase();
     kv["a/b/c/z"].erase();
     TEST_ASSERT(wkv_is_empty(&kv));
+}
+
+void test_match_trailing_any()
+{
+    Memory mem(50);
+    WildKV kv(mem);
+    kv["abc"]     = "01";
+    kv["abc/x"]   = "02";
+    kv["abc/x/y"] = "03";
+    kv["q/w/e"]   = "04"; // "q" and "q/w" have no value.
+    {
+        Collector col;
+        TEST_ASSERT_NULL(wkv_match(&kv, "abc/*"_wkv, &col, Collector::trampoline));
+        TEST_ASSERT_EQUAL_size_t(3, col.get_matches().size());
+        TEST_ASSERT(col.get_matches()[0].check("abc", {}, "01"));
+        TEST_ASSERT(col.get_matches()[1].check("abc/x", {{0, "x"}}, "02"));
+        TEST_ASSERT(col.get_matches()[2].check("abc/x/y", {{0, "x"}, {0, "y"}}, "03"));
+    }
+    {
+        Collector col;
+        TEST_ASSERT_NULL(wkv_match(&kv, "?/*"_wkv, &col, Collector::trampoline));
+        TEST_ASSERT_EQUAL_size_t(4, col.get_matches().size());
+        TEST_ASSERT(col.get_matches()[0].check("q/w/e", {{0, "q"}, {1, "w"}, {1, "e"}}, "04"));
+        TEST_ASSERT(col.get_matches()[1].check("abc", {{0, "abc"}}, "01"));
+        TEST_ASSERT(col.get_matches()[2].check("abc/x", {{0, "abc"}, {1, "x"}}, "02"));
+        TEST_ASSERT(col.get_matches()[3].check("abc/x/y", {{0, "abc"}, {1, "x"}, {1, "y"}}, "03"));
+    }
+    {
+        Collector col; // Zero segments in the middle: same substitutions.
+        TEST_ASSERT_NULL(wkv_match(&kv, "?/*/x"_wkv, &col, Collector::trampoline));
+        TEST_ASSERT(col.get_only().check("abc/x", {{0, "abc"}}, "02"));
+    }
+    {
+        Collector col;
+        TEST_ASSERT_NULL(wkv_match(&kv, "q/*"_wkv, &col, Collector::trampoline));
+        TEST_ASSERT(col.get_only().check("q/w/e", {{0, "w"}, {0, "e"}}, "04"));
+    }
+    {
+        Collector col; // If more than one * is present, the non-first * is treated verbatim.
+        TEST_ASSERT_NULL(wkv_match(&kv, "abc/*/*"_wkv, &col, Collector::trampoline));
+        TEST_ASSERT(col.get_matches().empty());
+    }
+    {
+        Collector col([](const Collector::Hit& hit) { return hit.value; }); // Stop at the zero-segment match.
+        TEST_ASSERT_EQUAL_STRING("01", wkv_match(&kv, "abc/*"_wkv, &col, Collector::trampoline));
+        TEST_ASSERT(col.get_only().check("abc", {}, "01"));
+    }
+    kv.purge();
 }
 
 void test_match_early_stop()
@@ -1303,6 +1355,90 @@ void test_route_3()
     TEST_ASSERT_EQUAL_size_t(0, mem.get_fragments());
 }
 
+void test_route_trailing_any()
+{
+    Memory mem(50);
+    WildKV kv(mem);
+    kv["abc"]     = "01";
+    kv["abc/*"]   = "02";
+    kv["abc/*/*"] = "03"; // dual * invalid, treated verbatim
+    kv["?/*"]     = "04";
+    kv["?/?/*"]   = "05";
+    kv["*"]       = "06";
+    kv["/*"]      = "07";
+    kv["?/*/x"]   = "08";
+    {
+        Collector col;
+        TEST_ASSERT_NULL(wkv_route(&kv, "abc"_wkv, &col, Collector::trampoline));
+        TEST_ASSERT_EQUAL_size_t(4, col.get_matches().size());
+        TEST_ASSERT(col.get_matches()[0].check("?/*", {{0, "abc"}}, "04"));
+        TEST_ASSERT(col.get_matches()[1].check("*", {{0, "abc"}}, "06"));
+        TEST_ASSERT(col.get_matches()[2].check("abc", {}, "01"));
+        TEST_ASSERT(col.get_matches()[3].check("abc/*", {}, "02"));
+    }
+    {
+        Collector col;
+        TEST_ASSERT_NULL(wkv_route(&kv, "abc/x"_wkv, &col, Collector::trampoline));
+        TEST_ASSERT_EQUAL_size_t(5, col.get_matches().size());
+        TEST_ASSERT(col.get_matches()[0].check("?/?/*", {{0, "abc"}, {1, "x"}}, "05"));
+        TEST_ASSERT(col.get_matches()[1].check("?/*/x", {{0, "abc"}}, "08"));
+        TEST_ASSERT(col.get_matches()[2].check("?/*", {{0, "abc"}, {1, "x"}}, "04"));
+        TEST_ASSERT(col.get_matches()[3].check("*", {{0, "abc"}, {0, "x"}}, "06"));
+        TEST_ASSERT(col.get_matches()[4].check("abc/*", {{0, "x"}}, "02"));
+    }
+    {
+        Collector col;
+        TEST_ASSERT_NULL(wkv_route(&kv, ""_wkv, &col, Collector::trampoline));
+        TEST_ASSERT_EQUAL_size_t(3, col.get_matches().size());
+        TEST_ASSERT(col.get_matches()[0].check("?/*", {{0, ""}}, "04"));
+        TEST_ASSERT(col.get_matches()[1].check("*", {{0, ""}}, "06"));
+        TEST_ASSERT(col.get_matches()[2].check("/*", {}, "07"));
+    }
+    {
+        Collector col([](const Collector::Hit& hit) { return hit.value; }); // Stop at the zero-segment match.
+        TEST_ASSERT_EQUAL_STRING("04", wkv_route(&kv, "abc"_wkv, &col, Collector::trampoline));
+        TEST_ASSERT(col.get_only().check("?/*", {{0, "abc"}}, "04"));
+    }
+    {
+        Collector col([](const Collector::Hit& hit) { return (hit.key == "abc") ? hit.value : nullptr; });
+        TEST_ASSERT_EQUAL_STRING("01", wkv_route(&kv, "abc"_wkv, &col, Collector::trampoline));
+        TEST_ASSERT_EQUAL_size_t(3, col.get_matches().size());
+        TEST_ASSERT(col.get_matches().back().check("abc", {}, "01")); // "abc/*" is not visited.
+    }
+    kv.purge();
+}
+
+void test_route_key_with_tokens() // Substitution tokens have no special meaning in the key.
+{
+    Memory mem(50);
+    WildKV kv(mem);
+    kv["?"]     = "01";
+    kv["?/*"]   = "02";
+    kv["*/*"]   = "03"; // dual * invalid, treated verbatim
+    kv["*/*/*"] = "04";
+    {
+        Collector col;
+        TEST_ASSERT_NULL(wkv_route(&kv, "?"_wkv, &col, Collector::trampoline));
+        TEST_ASSERT_EQUAL_size_t(2, col.get_matches().size());
+        TEST_ASSERT(col.get_matches()[0].check("?", {{0, "?"}}, "01"));
+        TEST_ASSERT(col.get_matches()[1].check("?/*", {{0, "?"}}, "02"));
+    }
+    {
+        Collector col;
+        TEST_ASSERT_NULL(wkv_route(&kv, "*"_wkv, &col, Collector::trampoline));
+        TEST_ASSERT_EQUAL_size_t(3, col.get_matches().size());
+        TEST_ASSERT(col.get_matches()[0].check("?", {{0, "*"}}, "01"));
+        TEST_ASSERT(col.get_matches()[1].check("?/*", {{0, "*"}}, "02"));
+        TEST_ASSERT(col.get_matches()[2].check("*/*", {}, "03"));
+    }
+    {
+        Collector col;
+        TEST_ASSERT_NULL(wkv_route(&kv, "*/a"_wkv, &col, Collector::trampoline));
+        TEST_ASSERT(col.get_only().check("?/*", {{0, "*"}, {1, "a"}}, "02"));
+    }
+    kv.purge();
+}
+
 void test_route_early_stop()
 {
     Memory mem(50);
@@ -1364,6 +1500,95 @@ void test_route_early_stop()
         TEST_ASSERT_EQUAL_STRING("i", wkv_route(&kv, "x/y/z"_wkv, &col, Collector::trampoline));
     }
     kv.purge();
+}
+
+/// Checks wkv_match() and wkv_route() against a trivial model on all patterns and keys of up to 3 segments.
+void test_match_route_exhaustive()
+{
+    using Substitutions = std::vector<std::pair<std::size_t, std::string>>;
+    using Table         = std::map<std::pair<std::string, std::string>, Substitutions>; // Keyed by (pattern, key).
+
+    static const auto split = [](const std::string& s) {
+        std::vector<std::string> out(1);
+        for (const char c : s) {
+            if (c == '/') {
+                out.emplace_back();
+            } else {
+                out.back() += c;
+            }
+        }
+        return out;
+    };
+    // The number of segments taken by the first * follows from the lengths, so there is at most one way to match.
+    static const auto model = [](const std::string& pattern, const std::string& key) -> std::optional<Substitutions> {
+        const auto        pat     = split(pattern);
+        const auto        seg     = split(key);
+        const std::size_t any     = static_cast<std::size_t>(std::ranges::find(pat, "*") - pat.begin());
+        const std::size_t has_any = (any < pat.size()) ? 1 : 0;
+        if ((seg.size() + has_any < pat.size()) || ((has_any == 0) && (seg.size() != pat.size()))) {
+            return std::nullopt;
+        }
+        Substitutions out;
+        std::size_t   ordinal = 0;
+        std::size_t   pos     = 0;
+        for (std::size_t i = 0; i < pat.size(); ++i) {
+            if (i == any) {
+                for (std::size_t n = seg.size() + 1 - pat.size(); n > 0; --n) {
+                    out.emplace_back(ordinal, seg.at(pos++));
+                }
+                ++ordinal;
+            } else if (pat.at(i) == "?") {
+                out.emplace_back(ordinal++, seg.at(pos++));
+            } else if (pat.at(i) != seg.at(pos++)) {
+                return std::nullopt;
+            }
+        }
+        return out;
+    };
+
+    std::vector<std::string> all{"", "a", "?", "*", "?a", "**"};
+    for (std::size_t i = 0; i < 6 + 36; ++i) {
+        for (const char* const suffix : {"/", "/a", "/?", "/*", "/?a", "/**"}) {
+            all.push_back(all.at(i) + suffix);
+        }
+    }
+
+    for (const std::size_t stride : {1U, 3U}) { // Skip some entries to obtain intermediate nodes without a value.
+        Memory mem(10000);
+        WildKV kv(mem);
+        Table  match_ref;
+        Table  route_ref;
+        for (std::size_t i = 0; i < all.size(); i += stride) {
+            const std::string& entry = all.at(i);
+            kv[entry]                = "x";
+            for (const auto& query : all) {
+                if (const auto subs = model(query, entry)) {
+                    match_ref.emplace(std::pair(query, entry), *subs);
+                }
+                if (const auto subs = model(entry, query)) {
+                    route_ref.emplace(std::pair(entry, query), *subs);
+                }
+            }
+        }
+        Table match;
+        Table route;
+        for (const auto& query : all) {
+            Collector col_match;
+            TEST_ASSERT_NULL(wkv_match(&kv, wkv_key(query), &col_match, Collector::trampoline));
+            for (const auto& hit : col_match.get_matches()) {
+                TEST_ASSERT(match.emplace(std::pair(query, hit.key), hit.substitutions).second); // No duplicates.
+            }
+            Collector col_route;
+            TEST_ASSERT_NULL(wkv_route(&kv, wkv_key(query), &col_route, Collector::trampoline));
+            for (const auto& hit : col_route.get_matches()) {
+                TEST_ASSERT(route.emplace(std::pair(hit.key, query), hit.substitutions).second); // No duplicates.
+            }
+        }
+        TEST_ASSERT(match == match_ref);
+        TEST_ASSERT(route == route_ref);
+        TEST_ASSERT((stride > 1) || (match == route));
+        kv.purge();
+    }
 }
 
 void test_has_substitution_tokens()
@@ -1435,12 +1660,17 @@ int main(const int argc, const char* const argv[])
     RUN_TEST(test_match_2);
     RUN_TEST(test_match_3);
     RUN_TEST(test_match_4);
+    RUN_TEST(test_match_trailing_any);
     RUN_TEST(test_match_early_stop);
 
     RUN_TEST(test_route);
     RUN_TEST(test_route_2);
     RUN_TEST(test_route_3);
+    RUN_TEST(test_route_trailing_any);
+    RUN_TEST(test_route_key_with_tokens);
     RUN_TEST(test_route_early_stop);
+
+    RUN_TEST(test_match_route_exhaustive);
 
     RUN_TEST(test_has_substitution_tokens);
     RUN_TEST(test_misc);

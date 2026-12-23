@@ -154,7 +154,6 @@ struct wkv_t
     char sep;
 
     /// The substitution characters can be changed at runtime to any non-zero character.
-    /// If they are equal, the one-segment substitution takes precedence.
     /// Currently, we require each substitution token to be just a single character long.
     /// We could trivially allow multi-character substitution tokens by replacing these chars with wkv_str_t,
     /// but there doesn't appear to be a need for that at the moment, and this feature comes with a performance penalty.
